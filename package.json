@@ -1,11 +1,11 @@
 {
-  "name": "mcp-design-system-next",
-  "version": "2.0.0",
-  "description": "MCP server for Sprout Design System (design-system-next)",
+  "name": "@toge-design-system/mcp-design-system-toge",
+  "version": "1.0.0",
+  "description": "MCP server for the Toge Design System (@toge-design-system/toge)",
   "type": "module",
   "main": "./dist/index.js",
   "bin": {
-    "mcp-design-system-next": "./dist/index.js"
+    "mcp-design-system-toge": "dist/index.js"
   },
   "files": [
     "dist"
@@ -20,7 +20,7 @@
   "keywords": [
     "mcp",
     "design-system",
-    "sprout",
+    "toge",
     "vue",
     "ai",
     "claude",
