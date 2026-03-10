@@ -179,7 +179,7 @@ function getSubComponents(componentDir: string, componentName: string): SubCompo
 // ─── MCP server ───────────────────────────────────────────────────────────────
 const server = new Server(
   {
-    name: 'mcp-design-system-next',
+    name: 'mcp-design-system-toge',
     version: '2.0.0',
   },
   {

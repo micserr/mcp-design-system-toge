@@ -1,17 +1,17 @@
-# mcp-design-system-next
+# mcp-design-system-toge
 
-An MCP (Model Context Protocol) server that provides AI assistants with deep, structured access to the Sprout Design System (`design-system-next`) component library. Uses AST parsing with `ts-morph` to extract typed props, emits, types, composable signatures, and more from the installed package source.
+An MCP (Model Context Protocol) server that provides AI assistants with deep, structured access to the Sprout Design System (`@toge-design-system/toge`) component library. Uses AST parsing with `ts-morph` to extract typed props, emits, types, composable signatures, and more from the installed package source.
 
 ## Installation
 
 ```bash
-npm install mcp-design-system-next
+npm install @toge-design-system/mcp-design-system-toge
 ```
 
 Or run directly with npx:
 
 ```bash
-npx mcp-design-system-next
+npx @toge-design-system/mcp-design-system-toge
 ```
 
 ## Configuration
@@ -21,9 +21,12 @@ Add to your MCP configuration file (`.mcp.json` or Claude Code settings):
 ```json
 {
   "mcpServers": {
-    "design-system-next": {
+    "design-system-toge": {
       "command": "npx",
-      "args": ["mcp-design-system-next"]
+      "args": ["@toge-design-system/mcp-design-system-toge"],
+      "env": {
+        "DESIGN_SYSTEM_SRC_PATH": "/path/to/Sprout-Design-System-Next"
+      }
     }
   }
 }
@@ -33,7 +36,7 @@ Add to your MCP configuration file (`.mcp.json` or Claude Code settings):
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
-| `get_package_info` | Get design-system-next package version, install/modified dates, and location | none |
+| `get_package_info` | Get toge design system package version, install/modified dates, and location | none |
 | `check_design_system` | Health check: package info, component counts, and parsing errors per component | none |
 | `list_components` | List all components with sub-component counts, optionally filtered by category | `category` (optional) |
 | `get_component` | Get detailed info: props, emits, types, sub-components, composables, slots, and usage example | `name` (required) |
@@ -94,7 +97,7 @@ For each component, the server returns structured JSON including:
 
 ### Package and Health
 
-- "What version of design-system-next is installed?"
+- "What version of the toge design system is installed?"
 - "Run a health check on the design system"
 - "Are there any components that failed to parse?"
 
@@ -149,12 +152,12 @@ For each component, the server returns structured JSON including:
 ### Migration/Comparison
 
 - "Does the design system have a tooltip component? Show me how to use it"
-- "I'm using a React Dialog - what's the equivalent in design-system-next?"
+- "I'm using a React Dialog - what's the equivalent in the toge design system?"
 - "Compare the Table component props with what I'm using in shadcn"
 
 ### Code Generation
 
-- "Generate a Vue component for a filter bar using design-system-next"
+- "Generate a Vue component for a filter bar using the toge design system"
 - "Write a dashboard layout using Card, Tabs, and Table from the design system"
 - "Create a feedback form with Input, Textarea, and Button"
 
@@ -164,11 +167,11 @@ These updates improve reliability, visibility, and freshness of design-system da
 
 ### Package version info (`get_package_info`)
 
-**What it is:** A tool that returns the installed `design-system-next` package version, location on disk, and install/last-modified timestamps (from `package.json` and file stats).
+**What it is:** A tool that returns the installed `@toge-design-system/toge` package version, location on disk, and install/last-modified timestamps (from `package.json` and file stats).
 
 **Usage:** Ask the AI to check which version of the design system you have before suggesting features. Example prompts:
 
-- "What version of design-system-next is installed?"
+- "What version of the toge design system is installed?"
 - "Where is the design system package located and when was it last modified?"
 
 Prevents the AI from suggesting APIs or components that don't exist in your installed version.
@@ -202,9 +205,9 @@ Returns `packageInfo`, `stats`, `errors`, and `lastSync` so you can fix broken p
 
 ### File watching and cache
 
-**What it is:** The server watches `design-system-next/src/**/*.{ts,vue}`. When a file changes, the cache for that component is invalidated. The next `get_component` for that component recomputes and returns fresh data. No server restart needed.
+**What it is:** The server watches the toge design system source files (`src/toge/**/*.{ts,vue}`). When a file changes, the cache for that component is invalidated. The next `get_component` for that component recomputes and returns fresh data. No server restart needed.
 
-**Usage:** When you develop or patch the design system locally (e.g. in `node_modules/design-system-next` or a linked package), just save files; the next time the AI asks for that component it gets the updated props, slots, composables, etc. To disable watching (e.g. in CI), set `DISABLE_MCP_WATCH=true` in the environment.
+**Usage:** When you develop or patch the design system locally, just save files; the next time the AI asks for that component it gets the updated props, slots, composables, etc. To disable watching (e.g. in CI), set `DISABLE_MCP_WATCH=true` in the environment.
 
 ### Composable parser (ts-morph)
 
@@ -216,7 +219,7 @@ Returns `packageInfo`, `stats`, `errors`, and `lastSync` so you can fix broken p
 
 ### How Parsing Works
 
-The server resolves the `design-system-next` package location at startup via Node's `createRequire` and reads source files directly from `node_modules/design-system-next/src/`. All parsing happens locally with zero network calls.
+The server resolves the `@toge-design-system/toge` package location at startup via `DESIGN_SYSTEM_SRC_PATH` env var or Node's `createRequire`, and reads source files directly from the toge source directory. All parsing happens locally with zero network calls.
 
 #### AST-Based Prop Extraction (ts-morph)
 
@@ -239,7 +242,7 @@ The type parser (`src/parsers/type-parser.ts`) reuses the same ts-morph `Project
 
 #### Sub-Component Discovery
 
-Components in `design-system-next` follow two sub-component patterns:
+Components follow two sub-component patterns:
 
 1. **Nested directories** — e.g., `table/table-actions/table-actions.vue` with an optional `.ts` file for props
 2. **Flat files** — e.g., `sidenav/sidenav-loader.vue` where a `.vue` file in the component root has a different name than the component itself
@@ -259,7 +262,7 @@ If parsing fails, `parseComposableWithFallback` returns an error and the raw fil
 
 #### Token Parsing
 
-Design tokens are extracted from `src/assets/scripts/*.ts` files using regex matching against known object patterns (`colorScheme`, `spacing`, `borderRadius`, `maxWidth`, `utilities`). The server uses **graceful fallback**: if a token file fails to parse, the response includes `error` and `rawSource` so the AI can still use the token file content.
+Design tokens are extracted from `src/tokens/scripts/*.ts` files using regex matching against known object patterns (`colorScheme`, `spacing`, `borderRadius`, `maxWidth`, `utilities`). The server uses **graceful fallback**: if a token file fails to parse, the response includes `error` and `rawSource` so the AI can still use the token file content.
 
 #### Slot Extraction
 
@@ -268,21 +271,21 @@ The slot parser (`src/parsers/slot-parser.ts`) scans the Vue template string for
 ### Caching and File Watching
 
 - **Component cache** — `get_component` results are cached in memory by component name. Repeated calls for the same component return the cached payload until invalidated.
-- **File watcher** — When the server runs, it watches `design-system-next/src/**/*.{ts,vue}` (via **chokidar**). On change/add/unlink, the cache for the affected component is invalidated so the next `get_component` returns fresh data. No restart needed when you edit the design system locally.
+- **File watcher** — When the server runs, it watches the toge source (via **chokidar**). On change/add/unlink, the cache for the affected component is invalidated so the next `get_component` returns fresh data. No restart needed when you edit the design system locally.
 - **Disable watching** — Set `DISABLE_MCP_WATCH=true` (e.g. in CI or when the design system is not under active development) to skip starting the watcher.
 - ts-morph's `Project` also caches source files in memory after the first parse, so repeated parsing is fast.
 
 ### How This Compares to shadcn/ui MCP Servers
 
-The [official shadcn MCP server](https://ui.shadcn.com/docs/mcp) and community alternatives (e.g., [Jpisnice/shadcn-ui-mcp-server](https://github.com/Jpisnice/shadcn-ui-mcp-server), [magnusrodseth/shadcn-mcp-server](https://github.com/magnusrodseth/shadcn-mcp-server)) take a fundamentally different approach.
+The [official shadcn MCP server](https://ui.shadcn.com/docs/mcp) and community alternatives take a fundamentally different approach.
 
 #### Data Source
 
 | | shadcn MCP servers | This server |
 |---|---|---|
-| **Source** | Fetch raw source from GitHub API or registry HTTP endpoints at runtime | Read from locally installed `node_modules` on disk |
+| **Source** | Fetch raw source from GitHub API or registry HTTP endpoints at runtime | Read from locally installed source on disk |
 | **Network** | Required (subject to GitHub rate limits: 60 req/hr unauthenticated, 5000 authenticated) | None — fully offline |
-| **Freshness** | Always fetches latest from upstream repo | Tied to the installed npm version; restart after `npm update` |
+| **Freshness** | Always fetches latest from upstream repo | Tied to the installed version; restart after updates |
 
 #### Parsing Strategy
 
@@ -319,7 +322,7 @@ The [official shadcn MCP server](https://ui.shadcn.com/docs/mcp) and community a
 
 ### Cons
 
-- **Coupled to the installed version** — The server only sees what's in `node_modules`. After `npm update`, the server must be restarted. shadcn servers always fetch the latest from GitHub.
+- **Coupled to the installed version** — The server only sees what's in the source path. After updates, the server must be restarted. shadcn servers always fetch the latest from GitHub.
 - **No install capability** — The official shadcn server can install components via the CLI. This server is read-only.
 - **No blocks/templates** — shadcn servers serve pre-built page layouts and templates. This server focuses on individual components and their APIs.
 - **ts-morph adds weight** — The `ts-morph` dependency (which bundles the TypeScript compiler) adds ~80 MB to `node_modules`. shadcn servers that simply fetch from GitHub have no heavy dependencies.
@@ -346,7 +349,7 @@ npm start
 
 - `@modelcontextprotocol/sdk` - MCP SDK for building servers
 - `chokidar` - File watcher for design-system source (cache invalidation)
-- `design-system-next` - Sprout Design System Vue component library
+- `@toge-design-system/toge` - Toge Design System Vue component library
 - `ts-morph` - TypeScript AST analysis for structured prop/type/composable extraction
 
 ## License
