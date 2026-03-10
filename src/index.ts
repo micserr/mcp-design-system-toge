@@ -7,33 +7,73 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { readdirSync, readFileSync, existsSync, statSync } from 'fs';
-import { join, dirname, relative, extname } from 'path';
-import { fileURLToPath } from 'url';
+import { join, dirname, extname } from 'path';
 import { createRequire } from 'module';
 
 import { parseComponentProps, getComponentNameFromPath, type PropDefinition } from './parsers/props-parser.js';
 import { parseVueFile, generateUsageExample } from './parsers/vue-parser.js';
-import { getAllTokens, parseColors, parseSpacing, parseBorderRadius, parseMaxWidth, parseUtilities } from './parsers/token-parser.js';
-import { parseComposable, type ComposableInfo } from './parsers/composable-parser.js';
+import { parseSlots, type SlotInfo } from './parsers/slot-parser.js';
+import {
+  getAllTokensWithFallback,
+  parseColorsWithFallback,
+  parseSpacingWithFallback,
+  parseBorderRadiusWithFallback,
+  parseMaxWidthWithFallback,
+  parseUtilitiesWithFallback,
+} from './parsers/token-parser.js';
+import { parseComposableWithFallback, type ComposableInfo } from './parsers/composable-parser.js';
 import { parseTypes, type TypeDefinition } from './parsers/type-parser.js';
+import { getPackageInfo } from './utils/package-info.js';
+import { runHealthCheck } from './utils/health-check.js';
+import { createCacheManager } from './utils/cache-manager.js';
+import { createWatcher } from './utils/file-watcher.js';
 
-// Resolve the design-system-next package path
+// ─── Resolve design system path ──────────────────────────────────────────────
+//
+// Priority:
+//   1. DESIGN_SYSTEM_SRC_PATH env var  → use directly (local clone of toge-design-system)
+//   2. npm-installed @toge-design-system/toge → resolve from node_modules
+//
 const require = createRequire(import.meta.url);
 let designSystemPath: string;
 
-try {
-  // Resolve the main entry point and find the package root
-  const designSystemMain = require.resolve('design-system-next');
-  // The main entry is at dist/design-system-next.es.js, so go up 2 levels
-  designSystemPath = join(dirname(designSystemMain), '..');
-} catch {
-  console.error('Could not find design-system-next package. Make sure it is installed.');
-  process.exit(1);
+const srcPathOverride = process.env.DESIGN_SYSTEM_SRC_PATH || null;
+
+if (srcPathOverride) {
+  designSystemPath = srcPathOverride;
+  console.error(`Using local design system source: ${designSystemPath}`);
+} else {
+  try {
+    const togeMain = require.resolve('@toge-design-system/toge');
+    // Main entry is at dist/toge.es.js → go up 2 levels to package root
+    designSystemPath = join(dirname(togeMain), '..');
+  } catch {
+    console.error(
+      'Could not find @toge-design-system/toge. ' +
+      'Set DESIGN_SYSTEM_SRC_PATH to your local toge-design-system clone, ' +
+      'or install @toge-design-system/toge (with src/ included in the package).'
+    );
+    process.exit(1);
+  }
 }
 
-const componentsPath = join(designSystemPath, 'src', 'components');
-const assetsPath = join(designSystemPath, 'src', 'assets');
-const storesPath = join(designSystemPath, 'src', 'stores');
+// ─── Path constants ───────────────────────────────────────────────────────────
+const primitivesPath = join(designSystemPath, 'src', 'toge', 'primitives');
+const moleculesPath  = join(designSystemPath, 'src', 'toge', 'molecules');
+const patternsPath   = join(designSystemPath, 'src', 'toge', 'patterns');
+const assetsPath     = join(designSystemPath, 'src', 'tokens');
+const storesPath     = join(designSystemPath, 'src', 'toge', 'stores');
+const docsBasePath   = process.env.DESIGN_SYSTEM_DOCS_PATH || null;
+
+// ─── Cache & file watcher ─────────────────────────────────────────────────────
+const componentCache = createCacheManager<Record<string, unknown>>();
+const watcher =
+  process.env.DISABLE_MCP_WATCH === 'true' ? null : createWatcher(designSystemPath, componentCache);
+if (watcher) {
+  console.error('MCP toge design-system file watcher started');
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function readDirectoryRecursive(dir: string, extensions: string[]): Record<string, string> {
   const result: Record<string, string> = {};
@@ -55,6 +95,13 @@ function readDirectoryRecursive(dir: string, extensions: string[]): Record<strin
   return result;
 }
 
+interface ComponentEntry {
+  name: string;
+  /** Absolute path to the component's directory */
+  dir: string;
+  category: 'primitive' | 'molecule' | 'pattern';
+}
+
 interface SubComponent {
   name: string;
   pascalName: string;
@@ -68,6 +115,25 @@ function toPascalCase(kebab: string): string {
     .join('');
 }
 
+function readComponentDir(basePath: string, category: ComponentEntry['category']): ComponentEntry[] {
+  if (!existsSync(basePath)) return [];
+  return readdirSync(basePath)
+    .filter(name => {
+      if (name === 'index.ts') return false;
+      const fullPath = join(basePath, name);
+      return statSync(fullPath).isDirectory();
+    })
+    .map(name => ({ name, dir: join(basePath, name), category }));
+}
+
+function getAllComponents(): ComponentEntry[] {
+  return [
+    ...readComponentDir(primitivesPath, 'primitive'),
+    ...readComponentDir(moleculesPath,  'molecule'),
+    ...readComponentDir(patternsPath,   'pattern'),
+  ];
+}
+
 function getSubComponents(componentDir: string, componentName: string): SubComponent[] {
   const subs: SubComponent[] = [];
   if (!existsSync(componentDir)) return subs;
@@ -78,33 +144,30 @@ function getSubComponents(componentDir: string, componentName: string): SubCompo
     const stat = statSync(fullPath);
 
     if (stat.isDirectory()) {
-      // Nested sub-component directory (e.g., table-actions/)
-      const subTsFile = join(fullPath, `${entry}.ts`);
-      const subVueFile = join(fullPath, `${entry}.vue`);
-      const hasTs = existsSync(subTsFile);
-      const hasVue = existsSync(subVueFile);
+      // Nested sub-component directory (e.g., table/head/, table/body/)
+      const subTypesFile = join(fullPath, `${entry}.types.ts`);
+      const subVueFile   = join(fullPath, `${entry}.vue`);
+      const hasTypes     = existsSync(subTypesFile);
+      const hasVue       = existsSync(subVueFile);
 
-      // Also check for PascalCase .vue files inside (e.g., tabs/DatePickerCalendarTab.vue)
       const innerEntries = readdirSync(fullPath);
-      const innerVues = innerEntries.filter(e => extname(e) === '.vue');
+      const innerVues    = innerEntries.filter(e => extname(e) === '.vue');
 
-      if (hasTs || hasVue) {
-        subs.push({ name: entry, pascalName: toPascalCase(entry), hasProps: hasTs });
+      if (hasTypes || hasVue) {
+        subs.push({ name: entry, pascalName: toPascalCase(entry), hasProps: hasTypes });
       } else if (innerVues.length > 0) {
-        // Directory with PascalCase .vue files (no matching kebab-case file)
         for (const vue of innerVues) {
           const vueName = vue.replace('.vue', '');
           subs.push({ name: vueName, pascalName: vueName, hasProps: false });
         }
       }
     } else if (extname(entry) === '.vue') {
-      // Flat sub-component: .vue file whose name differs from the main component
       const fileName = entry.replace('.vue', '');
       if (fileName !== componentName) {
         subs.push({
           name: fileName,
           pascalName: toPascalCase(fileName),
-          hasProps: existsSync(join(componentDir, `${fileName}.ts`)),
+          hasProps: existsSync(join(componentDir, `${fileName}.types.ts`)),
         });
       }
     }
@@ -113,7 +176,7 @@ function getSubComponents(componentDir: string, componentName: string): SubCompo
   return subs;
 }
 
-// Create the MCP server
+// ─── MCP server ───────────────────────────────────────────────────────────────
 const server = new Server(
   {
     name: 'mcp-design-system-next',
@@ -126,26 +189,42 @@ const server = new Server(
   }
 );
 
-// Tool definitions
+// ─── Tool definitions ─────────────────────────────────────────────────────────
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
     tools: [
       {
+        name: 'get_package_info',
+        description: 'Get toge design system package version, location, and install/modified dates',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      {
+        name: 'check_design_system',
+        description: 'Health check: package info, component stats, and parsing errors',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      {
         name: 'list_components',
-        description: 'List all available components in the Sprout Design System',
+        description: 'List all available components in the Toge Design System',
         inputSchema: {
           type: 'object',
           properties: {
             category: {
               type: 'string',
-              description: 'Optional category to filter by (e.g., "form", "layout", "feedback")',
+              description: 'Optional category to filter by: "primitive", "molecule", or "pattern"',
             },
           },
         },
       },
       {
         name: 'get_component',
-        description: 'Get detailed information about a specific component including props, emits, and usage example',
+        description: 'Get detailed information about a specific component including props, emits, slots, and usage example',
         inputSchema: {
           type: 'object',
           properties: {
@@ -190,13 +269,27 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'get_component_source',
-        description: 'Get the raw source files (.ts, .vue) for a component, including sub-components. Returns file paths as keys and contents as values for AI to read directly.',
+        description: 'Get the raw source files (.types.ts, .vue, .styles.ts, .state.ts) for a component. Returns file paths as keys and contents as values.',
         inputSchema: {
           type: 'object',
           properties: {
             name: {
               type: 'string',
               description: 'The component name (e.g., "table", "input", "modal")',
+            },
+          },
+          required: ['name'],
+        },
+      },
+      {
+        name: 'get_documentation',
+        description: 'Get documentation (markdown) for a component from local VitePress docs. Set DESIGN_SYSTEM_DOCS_PATH to the docs folder.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            name: {
+              type: 'string',
+              description: 'The component name (e.g., "accordion", "button")',
             },
           },
           required: ['name'],
@@ -242,109 +335,97 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   };
 });
 
-// Component categories for classification
-const componentCategories: Record<string, string[]> = {
-  form: ['button', 'checkbox', 'input', 'radio', 'select', 'slider', 'switch', 'textarea', 'file-upload', 'date-picker', 'time-picker'],
-  layout: ['accordion', 'card', 'collapsible', 'sidenav', 'sidepanel', 'tabs', 'modal'],
-  data: ['avatar', 'badge', 'banner', 'calendar', 'calendar-cell', 'chips', 'empty-state', 'list', 'lozenge', 'progress-bar', 'status', 'table', 'audit-trail'],
-  feedback: ['snackbar', 'tooltip', 'popper'],
-  navigation: ['dropdown', 'stepper', 'floating-action'],
-  filter: ['attribute-filter', 'filter'],
-  utility: ['icon', 'logo'],
-};
-
-function getComponentCategory(name: string): string {
-  for (const [category, components] of Object.entries(componentCategories)) {
-    if (components.includes(name)) {
-      return category;
-    }
-  }
-  return 'other';
-}
-
-function getAllComponents(): string[] {
-  if (!existsSync(componentsPath)) {
-    return [];
-  }
-
-  return readdirSync(componentsPath).filter(name => {
-    const fullPath = join(componentsPath, name);
-    return statSync(fullPath).isDirectory();
-  });
-}
-
-// Tool handlers
+// ─── Tool handlers ────────────────────────────────────────────────────────────
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
 
   switch (name) {
+    case 'get_package_info': {
+      const info = getPackageInfo(designSystemPath);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(info, null, 2) }],
+      };
+    }
+
+    case 'check_design_system': {
+      const packageInfo = getPackageInfo(designSystemPath);
+      const result = runHealthCheck([primitivesPath, moleculesPath, patternsPath], packageInfo);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      };
+    }
+
     case 'list_components': {
       const category = (args as { category?: string })?.category?.toLowerCase();
       let components = getAllComponents();
 
       if (category) {
-        components = components.filter(c => getComponentCategory(c) === category);
+        components = components.filter(c => c.category === category);
       }
 
       const result = components.map(c => {
-        const subs = getSubComponents(join(componentsPath, c), c);
+        const subs = getSubComponents(c.dir, c.name);
         return {
-          name: c,
-          pascalName: getComponentNameFromPath(join(componentsPath, c)),
-          category: getComponentCategory(c),
+          name: c.name,
+          pascalName: getComponentNameFromPath(c.dir),
+          category: c.category,
           subComponentCount: subs.length,
           subComponents: subs.map(s => s.name),
         };
       });
 
       return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(result, null, 2),
-          },
-        ],
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
       };
     }
 
     case 'get_component': {
       const componentName = (args as { name: string }).name.toLowerCase();
-      const componentDir = join(componentsPath, componentName);
+      const allComponents = getAllComponents();
+      const entry = allComponents.find(c => c.name === componentName);
 
-      if (!existsSync(componentDir)) {
+      if (!entry) {
         return {
-          content: [
-            {
-              type: 'text',
-              text: `Component "${componentName}" not found. Use list_components to see available components.`,
-            },
-          ],
+          content: [{
+            type: 'text',
+            text: `Component "${componentName}" not found. Use list_components to see available components.`,
+          }],
           isError: true,
         };
       }
 
-      const tsFile = join(componentDir, `${componentName}.ts`);
-      const vueFile = join(componentDir, `${componentName}.vue`);
+      const cached = componentCache.get(componentName);
+      if (cached) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify(cached, null, 2) }],
+        };
+      }
+
+      const componentDir = entry.dir;
+      const typesFile = join(componentDir, `${componentName}.types.ts`);
+      const vueFile   = join(componentDir, `${componentName}.vue`);
 
       let props: PropDefinition[] = [];
       let emits: { name: string; payloadType?: string }[] = [];
-
       let types: TypeDefinition[] = [];
-      if (existsSync(tsFile)) {
-        const parsed = parseComponentProps(tsFile);
+
+      if (existsSync(typesFile)) {
+        const parsed = parseComponentProps(typesFile);
         props = parsed.props;
         emits = parsed.emits;
-        types = parseTypes(tsFile);
+        types = parseTypes(typesFile);
       }
 
       let template = '';
+      let slots: SlotInfo[] = [];
       if (existsSync(vueFile)) {
         const vue = parseVueFile(vueFile);
         template = vue.template;
+        slots = parseSlots(vue.template);
       }
 
       const pascalName = getComponentNameFromPath(componentDir);
-      const example = generateUsageExample(pascalName, props);
+      const example = generateUsageExample(pascalName, props, slots);
 
       // Sub-components
       const subs = getSubComponents(componentDir, componentName);
@@ -352,12 +433,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         let subProps: PropDefinition[] = [];
         let subEmits: { name: string; payloadType?: string }[] = [];
         if (sub.hasProps) {
-          // Try nested dir first, then flat file
-          const subTsPath = existsSync(join(componentDir, sub.name, `${sub.name}.ts`))
-            ? join(componentDir, sub.name, `${sub.name}.ts`)
-            : join(componentDir, `${sub.name}.ts`);
-          if (existsSync(subTsPath)) {
-            const parsed = parseComponentProps(subTsPath);
+          const subTypesPath = existsSync(join(componentDir, sub.name, `${sub.name}.types.ts`))
+            ? join(componentDir, sub.name, `${sub.name}.types.ts`)
+            : join(componentDir, `${sub.name}.types.ts`);
+          if (existsSync(subTypesPath)) {
+            const parsed = parseComponentProps(subTypesPath);
             subProps = parsed.props;
             subEmits = parsed.emits;
           }
@@ -372,11 +452,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       // Composables
       const composables: ComposableInfo[] = [];
+      const composableErrors: Array<{ fileName: string; error: string; rawSource?: string }> = [];
       if (existsSync(componentDir)) {
         const dirEntries = readdirSync(componentDir);
-        for (const entry of dirEntries) {
-          if (entry.startsWith('use-') && entry.endsWith('.ts')) {
-            composables.push(parseComposable(join(componentDir, entry)));
+        for (const dirEntry of dirEntries) {
+          if (dirEntry.startsWith('use-') && dirEntry.endsWith('.ts')) {
+            const parsed = parseComposableWithFallback(join(componentDir, dirEntry));
+            if ('composable' in parsed) {
+              composables.push(parsed.composable);
+            } else {
+              composableErrors.push({
+                fileName: dirEntry,
+                error: parsed.error,
+                rawSource: parsed.rawSource || undefined,
+              });
+            }
           }
         }
       }
@@ -384,23 +474,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const result = {
         name: componentName,
         pascalName,
-        category: getComponentCategory(componentName),
+        category: entry.category,
         props,
         emits,
         template,
+        slots,
         usageExample: example,
         types,
         subComponents: subComponentDetails,
         composables,
+        ...(composableErrors.length > 0 && { composableErrors }),
       };
 
+      componentCache.set(componentName, result);
       return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(result, null, 2),
-          },
-        ],
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
       };
     }
 
@@ -409,21 +497,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const components = getAllComponents();
 
       const matches = components.filter(c => {
-        const pascalName = getComponentNameFromPath(join(componentsPath, c));
-        const category = getComponentCategory(c);
-        const subs = getSubComponents(join(componentsPath, c), c);
+        const pascalName = getComponentNameFromPath(c.dir);
+        const subs = getSubComponents(c.dir, c.name);
         const subNames = subs.map(s => s.name).join(' ');
 
-        // Build search blob: name, pascalName, category, sub-component names, prop names
-        let searchBlob = `${c} ${pascalName} ${category} ${subNames}`.toLowerCase();
+        let searchBlob = `${c.name} ${pascalName} ${c.category} ${subNames}`.toLowerCase();
 
-        // Add prop names if .ts file exists
-        const tsFile = join(componentsPath, c, `${c}.ts`);
-        if (existsSync(tsFile)) {
+        const typesFile = join(c.dir, `${c.name}.types.ts`);
+        if (existsSync(typesFile)) {
           try {
-            const parsed = parseComponentProps(tsFile);
-            const propNames = parsed.props.map(p => p.name).join(' ');
-            searchBlob += ` ${propNames}`;
+            const parsed = parseComponentProps(typesFile);
+            searchBlob += ` ${parsed.props.map(p => p.name).join(' ')}`;
           } catch {
             // Skip if parsing fails
           }
@@ -433,18 +517,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       });
 
       const result = matches.map(c => ({
-        name: c,
-        pascalName: getComponentNameFromPath(join(componentsPath, c)),
-        category: getComponentCategory(c),
+        name: c.name,
+        pascalName: getComponentNameFromPath(c.dir),
+        category: c.category,
       }));
 
       return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(result, null, 2),
-          },
-        ],
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
       };
     }
 
@@ -461,11 +540,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const matches: Array<{ component: string; pascalName: string; matchedProps: PropDefinition[] }> = [];
 
       for (const c of components) {
-        const tsFile = join(componentsPath, c, `${c}.ts`);
-        if (!existsSync(tsFile)) continue;
+        const typesFile = join(c.dir, `${c.name}.types.ts`);
+        if (!existsSync(typesFile)) continue;
 
         try {
-          const parsed = parseComponentProps(tsFile);
+          const parsed = parseComponentProps(typesFile);
           const matched = parsed.props.filter(p => {
             const nameMatch = propName ? p.name.toLowerCase().includes(propName.toLowerCase()) : true;
             const typeMatch = propType ? p.type.toLowerCase().includes(propType.toLowerCase()) : true;
@@ -474,23 +553,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
           if (matched.length > 0) {
             matches.push({
-              component: c,
-              pascalName: getComponentNameFromPath(join(componentsPath, c)),
+              component: c.name,
+              pascalName: getComponentNameFromPath(c.dir),
               matchedProps: matched,
             });
           }
 
           // Also check sub-components
-          const subs = getSubComponents(join(componentsPath, c), c);
+          const subs = getSubComponents(c.dir, c.name);
           for (const sub of subs) {
             if (!sub.hasProps) continue;
-            const subTsPath = existsSync(join(componentsPath, c, sub.name, `${sub.name}.ts`))
-              ? join(componentsPath, c, sub.name, `${sub.name}.ts`)
-              : join(componentsPath, c, `${sub.name}.ts`);
-            if (!existsSync(subTsPath)) continue;
+            const subTypesPath = existsSync(join(c.dir, sub.name, `${sub.name}.types.ts`))
+              ? join(c.dir, sub.name, `${sub.name}.types.ts`)
+              : join(c.dir, `${sub.name}.types.ts`);
+            if (!existsSync(subTypesPath)) continue;
 
             try {
-              const subParsed = parseComponentProps(subTsPath);
+              const subParsed = parseComponentProps(subTypesPath);
               const subMatched = subParsed.props.filter(p => {
                 const nameMatch = propName ? p.name.toLowerCase().includes(propName.toLowerCase()) : true;
                 const typeMatch = propType ? p.type.toLowerCase().includes(propType.toLowerCase()) : true;
@@ -498,7 +577,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               });
               if (subMatched.length > 0) {
                 matches.push({
-                  component: `${c}/${sub.name}`,
+                  component: `${c.name}/${sub.name}`,
                   pascalName: sub.pascalName,
                   matchedProps: subMatched,
                 });
@@ -519,18 +598,43 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     case 'get_component_source': {
       const componentName = (args as { name: string }).name.toLowerCase();
-      const componentDir = join(componentsPath, componentName);
+      const allComponents = getAllComponents();
+      const entry = allComponents.find(c => c.name === componentName);
 
-      if (!existsSync(componentDir)) {
+      if (!entry) {
         return {
           content: [{ type: 'text', text: `Component "${componentName}" not found. Use list_components to see available components.` }],
           isError: true,
         };
       }
 
-      const files = readDirectoryRecursive(componentDir, ['.ts', '.vue']);
+      const files = readDirectoryRecursive(entry.dir, ['.ts', '.vue']);
       return {
         content: [{ type: 'text', text: JSON.stringify(files, null, 2) }],
+      };
+    }
+
+    case 'get_documentation': {
+      const docName = (args as { name: string }).name.toLowerCase();
+      if (!docsBasePath) {
+        return {
+          content: [{ type: 'text', text: 'DESIGN_SYSTEM_DOCS_PATH is not set. Set it to the path to your docs/ folder.' }],
+          isError: true,
+        };
+      }
+      const filePath = join(docsBasePath, 'locales', 'en', 'documentation', 'components', docName, `${docName}.md`);
+      if (!existsSync(filePath)) {
+        return {
+          content: [{
+            type: 'text',
+            text: `Documentation for "${docName}" not found. Check DESIGN_SYSTEM_DOCS_PATH and that locales/en/documentation/components/${docName}/${docName}.md exists.`,
+          }],
+          isError: true,
+        };
+      }
+      const content = readFileSync(filePath, 'utf-8');
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ name: docName, content }, null, 2) }],
       };
     }
 
@@ -541,42 +645,35 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       switch (tokenType) {
         case 'colors':
-          result = parseColors(assetsPath);
+          result = parseColorsWithFallback(assetsPath);
           break;
         case 'spacing':
-          result = parseSpacing(assetsPath);
+          result = parseSpacingWithFallback(assetsPath);
           break;
         case 'radius':
-          result = parseBorderRadius(assetsPath);
+          result = parseBorderRadiusWithFallback(assetsPath);
           break;
         case 'maxWidth':
-          result = parseMaxWidth(assetsPath);
+          result = parseMaxWidthWithFallback(assetsPath);
           break;
         case 'utilities':
-          result = parseUtilities(assetsPath);
+          result = parseUtilitiesWithFallback(assetsPath);
           break;
         case 'all':
-          result = getAllTokens(assetsPath);
+          result = getAllTokensWithFallback(assetsPath);
           break;
         default:
           return {
-            content: [
-              {
-                type: 'text',
-                text: `Invalid token type "${tokenType}". Use one of: colors, spacing, radius, maxWidth, utilities, all`,
-              },
-            ],
+            content: [{
+              type: 'text',
+              text: `Invalid token type "${tokenType}". Use one of: colors, spacing, radius, maxWidth, utilities, all`,
+            }],
             isError: true,
           };
       }
 
       return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(result, null, 2),
-          },
-        ],
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
       };
     }
 
@@ -621,7 +718,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const storeFiles = readdirSync(storesPath).filter(f => extname(f) === '.ts');
 
       if (storeName) {
-        const storeFile = storeFiles.find(f => f.replace('.ts', '') === storeName || f === storeName || f === `${storeName}.ts`);
+        const storeFile = storeFiles.find(f =>
+          f.replace('.ts', '') === storeName || f === storeName || f === `${storeName}.ts`
+        );
         if (!storeFile) {
           return {
             content: [{ type: 'text', text: `Store "${storeName}" not found. Available stores: ${storeFiles.map(f => f.replace('.ts', '')).join(', ')}` }],
@@ -634,7 +733,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
-      // List all stores with source
       const stores = storeFiles.map(f => ({
         name: f.replace('.ts', ''),
         fileName: f,
@@ -648,22 +746,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     default:
       return {
-        content: [
-          {
-            type: 'text',
-            text: `Unknown tool: ${name}`,
-          },
-        ],
+        content: [{ type: 'text', text: `Unknown tool: ${name}` }],
         isError: true,
       };
   }
 });
 
-// Start the server
+// ─── Start server ─────────────────────────────────────────────────────────────
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error('Sprout Design System MCP server started');
+  console.error('Toge Design System MCP server started');
 }
 
 main().catch((error) => {

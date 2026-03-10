@@ -1,5 +1,7 @@
-import { readFileSync } from 'fs';
+import { readFileSync, existsSync } from 'fs';
 import { basename } from 'path';
+import { SyntaxKind, Node, type ObjectLiteralExpression, type Block } from 'ts-morph';
+import { getSharedProject } from './props-parser.js';
 
 export interface ComposableInfo {
   name: string;
@@ -8,57 +10,89 @@ export interface ComposableInfo {
   returnedMembers: string[];
 }
 
-export function parseComposable(filePath: string): ComposableInfo {
-  const content = readFileSync(filePath, 'utf-8');
-  const fileName = basename(filePath);
+export type ComposableParseResult =
+  | { composable: ComposableInfo }
+  | { error: string; filesFound: string[]; rawSource: string };
 
-  // Find the exported function matching use*
-  // Patterns: export const useX = (params) => { ... } or export function useX(params) { ... }
-  const arrowMatch = content.match(
-    /export\s+const\s+(use\w+)\s*=\s*\(([^)]*)\)[^=]*=>\s*\{/
-  );
-  const funcMatch = content.match(
-    /export\s+function\s+(use\w+)\s*\(([^)]*)\)/
-  );
+const SKIP_MEMBERS = new Set(['return', 'const', 'let', 'var', 'if', 'else', 'value']);
 
-  const match = arrowMatch || funcMatch;
-  const name = match ? match[1] : fileName.replace('.ts', '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-  const params = match ? match[2].trim() : '';
-
-  // Build signature from params
-  // Simplify by extracting parameter names and types
-  const paramParts = params
-    .split(',')
-    .map(p => p.trim())
-    .filter(p => p);
-
-  const signature = paramParts.length > 0
-    ? `(${paramParts.map(p => {
-        // Extract name: type pattern
-        const colonIdx = p.indexOf(':');
-        if (colonIdx > -1) {
-          return p.substring(0, colonIdx).trim() + ': ' + p.substring(colonIdx + 1).trim();
-        }
-        return p;
-      }).join(', ')})`
-    : '()';
-
-  // Find the last return { ... } block and extract property names
-  const returnedMembers: string[] = [];
-  const returnBlocks = [...content.matchAll(/return\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}/g)];
-  if (returnBlocks.length > 0) {
-    const lastReturn = returnBlocks[returnBlocks.length - 1][1];
-    // Extract property names from the return object
-    const memberRegex = /(\w+)(?:\s*[:,]|\s*$)/g;
-    let memberMatch;
-    while ((memberMatch = memberRegex.exec(lastReturn)) !== null) {
-      const member = memberMatch[1];
-      // Skip common keywords that appear in return blocks
-      if (!['return', 'const', 'let', 'var', 'if', 'else', 'value'].includes(member)) {
-        returnedMembers.push(member);
-      }
+function getMembersFromObjectLiteral(expr: ObjectLiteralExpression): string[] {
+  const members: string[] = [];
+  for (const prop of expr.getProperties()) {
+    if (Node.isPropertyAssignment(prop) || Node.isShorthandPropertyAssignment(prop)) {
+      const name = prop.getName();
+      if (name && !SKIP_MEMBERS.has(name)) members.push(name);
     }
   }
+  return members;
+}
 
-  return { name, fileName, signature, returnedMembers };
+function getReturnedMembersFromBlock(body: Block): string[] {
+  const returnStatements = body.getDescendantsOfKind(SyntaxKind.ReturnStatement);
+  const lastReturn = returnStatements[returnStatements.length - 1];
+  if (!lastReturn) return [];
+  const expr = lastReturn.getExpression();
+  if (!expr || !Node.isObjectLiteralExpression(expr)) return [];
+  return getMembersFromObjectLiteral(expr);
+}
+
+export function parseComposable(filePath: string, content?: string): ComposableInfo {
+  const raw = content ?? readFileSync(filePath, 'utf-8');
+  const fileName = basename(filePath);
+  const project = getSharedProject();
+  let sourceFile = project.getSourceFile(filePath);
+  if (!sourceFile) {
+    sourceFile = project.addSourceFileAtPath(filePath);
+  }
+
+  const exportedFunctions = sourceFile.getFunctions().filter(f => f.isExported());
+  const useFunction = exportedFunctions.find(f => /^use\w+/.test(f.getName() ?? ''));
+  if (useFunction) {
+    const name = useFunction.getName() ?? '';
+    const params = useFunction.getParameters();
+    const signature = `(${params.map(p => `${p.getName()}${p.getType().getText() ? ': ' + p.getType().getText() : ''}`).join(', ')})`;
+    const body = useFunction.getBody();
+    const returnedMembers = body && Node.isBlock(body) ? getReturnedMembersFromBlock(body) : [];
+    return { name, fileName, signature, returnedMembers };
+  }
+
+  const variableStatements = sourceFile.getVariableStatements().filter(s => s.isExported());
+  for (const stmt of variableStatements) {
+    const decl = stmt.getDeclarationList().getDeclarations()[0];
+    if (!decl) continue;
+    const init = decl.getInitializer();
+    if (!init || init.getKind() !== SyntaxKind.ArrowFunction) continue;
+    const nameFromDecl = decl.getName();
+    if (typeof nameFromDecl !== 'string' || !/^use\w+/.test(nameFromDecl)) continue;
+    const arrow = init as import('ts-morph').ArrowFunction;
+    const params = arrow.getParameters();
+    const signature = `(${params.map(p => `${p.getName()}${p.getType().getText() ? ': ' + p.getType().getText() : ''}`).join(', ')})`;
+    const body = arrow.getBody();
+    let returnedMembers: string[] = [];
+    if (body) {
+      if (Node.isObjectLiteralExpression(body)) {
+        returnedMembers = getMembersFromObjectLiteral(body);
+      } else if (Node.isBlock(body)) {
+        returnedMembers = getReturnedMembersFromBlock(body);
+      }
+    }
+    return { name: nameFromDecl, fileName, signature, returnedMembers };
+  }
+
+  throw new Error('No exported use* function or const found');
+}
+
+export function parseComposableWithFallback(filePath: string): ComposableParseResult {
+  const fileName = basename(filePath);
+  if (!existsSync(filePath)) {
+    return { error: 'File not found', filesFound: [fileName], rawSource: '' };
+  }
+  const rawSource = readFileSync(filePath, 'utf-8');
+  try {
+    const composable = parseComposable(filePath, rawSource);
+    return { composable };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { error: message, filesFound: [fileName], rawSource };
+  }
 }

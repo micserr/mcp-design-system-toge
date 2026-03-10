@@ -223,3 +223,109 @@ export function getAllTokens(assetsPath: string): DesignTokens {
     utilities: parseUtilities(assetsPath),
   };
 }
+
+function readFileSafe(path: string): { content: string } | { error: string } {
+  try {
+    if (!existsSync(path)) return { error: 'File not found' };
+    return { content: readFileSync(path, 'utf-8') };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+export type TokenParseSuccess<T> = { tokens: T };
+export type TokenParseFallback = { error: string; rawSource: string };
+export type TokenParseResult<T> = TokenParseSuccess<T> | TokenParseFallback;
+
+export function parseColorsWithFallback(assetsPath: string): TokenParseResult<ColorToken[]> {
+  const colorsPath = join(assetsPath, 'scripts', 'colors.ts');
+  const read = readFileSafe(colorsPath);
+  if ('error' in read) return { error: read.error, rawSource: '' };
+  try {
+    const colors = parseColors(assetsPath);
+    return { tokens: colors };
+  } catch {
+    return { error: 'Could not parse colors', rawSource: read.content };
+  }
+}
+
+export function parseSpacingWithFallback(assetsPath: string): TokenParseResult<SpacingToken[]> {
+  const spacingPath = join(assetsPath, 'scripts', 'spacing.ts');
+  const read = readFileSafe(spacingPath);
+  if ('error' in read) return { error: read.error, rawSource: '' };
+  try {
+    const tokens = parseSpacing(assetsPath);
+    return { tokens };
+  } catch {
+    return { error: 'Could not parse spacing', rawSource: read.content };
+  }
+}
+
+export function parseBorderRadiusWithFallback(assetsPath: string): TokenParseResult<BorderRadiusToken[]> {
+  const radiusPath = join(assetsPath, 'scripts', 'border-radius.ts');
+  const read = readFileSafe(radiusPath);
+  if ('error' in read) return { error: read.error, rawSource: '' };
+  try {
+    const tokens = parseBorderRadius(assetsPath);
+    return { tokens };
+  } catch {
+    return { error: 'Could not parse border-radius', rawSource: read.content };
+  }
+}
+
+export function parseMaxWidthWithFallback(assetsPath: string): TokenParseResult<MaxWidthToken[]> {
+  const maxWidthPath = join(assetsPath, 'scripts', 'max-width.ts');
+  const read = readFileSafe(maxWidthPath);
+  if ('error' in read) return { error: read.error, rawSource: '' };
+  try {
+    const tokens = parseMaxWidth(assetsPath);
+    return { tokens };
+  } catch {
+    return { error: 'Could not parse max-width', rawSource: read.content };
+  }
+}
+
+export function parseUtilitiesWithFallback(assetsPath: string): TokenParseResult<UtilityToken[]> {
+  const utilitiesPath = join(assetsPath, 'scripts', 'utilities.ts');
+  const read = readFileSafe(utilitiesPath);
+  if ('error' in read) return { error: read.error, rawSource: '' };
+  try {
+    const tokens = parseUtilities(assetsPath);
+    return { tokens };
+  } catch {
+    return { error: 'Could not parse utilities', rawSource: read.content };
+  }
+}
+
+export interface GetAllTokensWithFallbackResult {
+  colors: TokenParseResult<ColorToken[]>;
+  spacing: TokenParseResult<SpacingToken[]>;
+  borderRadius: TokenParseResult<BorderRadiusToken[]>;
+  maxWidth: TokenParseResult<MaxWidthToken[]>;
+  utilities: TokenParseResult<UtilityToken[]>;
+  errors: Array<{ type: string; error: string; rawSource?: string }>;
+}
+
+export function getAllTokensWithFallback(assetsPath: string): GetAllTokensWithFallbackResult {
+  const colors = parseColorsWithFallback(assetsPath);
+  const spacing = parseSpacingWithFallback(assetsPath);
+  const borderRadius = parseBorderRadiusWithFallback(assetsPath);
+  const maxWidth = parseMaxWidthWithFallback(assetsPath);
+  const utilities = parseUtilitiesWithFallback(assetsPath);
+
+  const errors: Array<{ type: string; error: string; rawSource?: string }> = [];
+  if ('error' in colors) errors.push({ type: 'colors', error: colors.error, rawSource: colors.rawSource || undefined });
+  if ('error' in spacing) errors.push({ type: 'spacing', error: spacing.error, rawSource: spacing.rawSource || undefined });
+  if ('error' in borderRadius) errors.push({ type: 'borderRadius', error: borderRadius.error, rawSource: borderRadius.rawSource || undefined });
+  if ('error' in maxWidth) errors.push({ type: 'maxWidth', error: maxWidth.error, rawSource: maxWidth.rawSource || undefined });
+  if ('error' in utilities) errors.push({ type: 'utilities', error: utilities.error, rawSource: utilities.rawSource || undefined });
+
+  return {
+    colors,
+    spacing,
+    borderRadius,
+    maxWidth,
+    utilities,
+    errors,
+  };
+}

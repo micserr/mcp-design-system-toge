@@ -33,12 +33,15 @@ Add to your MCP configuration file (`.mcp.json` or Claude Code settings):
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
+| `get_package_info` | Get design-system-next package version, install/modified dates, and location | none |
+| `check_design_system` | Health check: package info, component counts, and parsing errors per component | none |
 | `list_components` | List all components with sub-component counts, optionally filtered by category | `category` (optional) |
-| `get_component` | Get detailed info: props, emits, types, sub-components, composables, and usage example | `name` (required) |
+| `get_component` | Get detailed info: props, emits, types, sub-components, composables, slots, and usage example | `name` (required) |
 | `get_component_source` | Get raw `.ts`/`.vue` source files for a component and its sub-components | `name` (required) |
+| `get_documentation` | Get documentation (markdown) for a component from local VitePress docs | `name` (required) |
 | `search_components` | Search components by keyword across names, categories, sub-components, and prop names | `query` (required) |
 | `search_by_prop` | Find components that have a specific prop name or prop type | `propName` (optional), `propType` (optional) |
-| `get_tokens` | Get design tokens (colors, spacing, border-radius, utilities, etc.) | `type` (required) |
+| `get_tokens` | Get design tokens (colors, spacing, border-radius, utilities, etc.); returns errors + raw source on parse failure | `type` (required) |
 | `list_assets` | List available image assets and empty-state illustrations | none |
 | `get_store` | Get Pinia store source code; omit name to list all stores | `name` (optional) |
 
@@ -69,6 +72,10 @@ Use these with `get_tokens`:
 | `utilities` | Utility classes (e.g., bg-overlay) |
 | `all` | All tokens combined |
 
+### Documentation (get_documentation)
+
+Docs are read from local VitePress markdown. Set `DESIGN_SYSTEM_DOCS_PATH` to the path to your `docs/` folder (the one containing `locales/en/documentation/components/{name}/{name}.md`). Example prompt: "Get the documentation for the Accordion component."
+
 ## What `get_component` Returns
 
 For each component, the server returns structured JSON including:
@@ -77,11 +84,19 @@ For each component, the server returns structured JSON including:
 - **emits** — Event name and payload type
 - **types** — Exported interfaces, type aliases, and const arrays from the component's `.ts` file
 - **subComponents** — Nested and flat sub-components with their own props and emits
-- **composables** — `use-*.ts` hook signatures and returned members
+- **composables** — `use-*.ts` hook signatures and returned members (parsed with ts-morph)
+- **slots** — Slot names, scoped props, and default vs named slots from the template
+- **composableErrors** — (when present) Files where composable parsing failed, with `error` and optional `rawSource` for the AI to read
 - **template** — Vue template markup
-- **usageExample** — Auto-generated Vue SFC usage snippet
+- **usageExample** — Auto-generated Vue SFC usage snippet (includes slot placeholders when slots exist)
 
 ## Example Prompts
+
+### Package and Health
+
+- "What version of design-system-next is installed?"
+- "Run a health check on the design system"
+- "Are there any components that failed to parse?"
 
 ### Component Discovery
 
@@ -98,9 +113,10 @@ For each component, the server returns structured JSON including:
 - "What events does the DatePicker emit?"
 - "Show me the raw source code for the Table component"
 
-### Sub-Components and Composables
+### Sub-Components, Slots, and Composables
 
 - "What sub-components does the Table have?"
+- "What slots does the Modal have? How do I use the header slot?"
 - "What does the useTable composable return?"
 - "Show me the props for table-pagination"
 
@@ -142,6 +158,60 @@ For each component, the server returns structured JSON including:
 - "Write a dashboard layout using Card, Tabs, and Table from the design system"
 - "Create a feedback form with Input, Textarea, and Button"
 
+## Recent Updates (MCP Improvements)
+
+These updates improve reliability, visibility, and freshness of design-system data.
+
+### Package version info (`get_package_info`)
+
+**What it is:** A tool that returns the installed `design-system-next` package version, location on disk, and install/last-modified timestamps (from `package.json` and file stats).
+
+**Usage:** Ask the AI to check which version of the design system you have before suggesting features. Example prompts:
+
+- "What version of design-system-next is installed?"
+- "Where is the design system package located and when was it last modified?"
+
+Prevents the AI from suggesting APIs or components that don't exist in your installed version.
+
+### Health check (`check_design_system`)
+
+**What it is:** A tool that runs a full pass over all components: counts total components, components with props/types, sub-components, and collects parsing errors (e.g. composable or props parse failures) with severity.
+
+**Usage:** Use it to see what's working and what's broken. Example prompts:
+
+- "Run a health check on the design system"
+- "Are there any components that failed to parse? Show me the errors"
+
+Returns `packageInfo`, `stats`, `errors`, and `lastSync` so you can fix broken parsers or missing files.
+
+### Graceful degradation (parsers)
+
+**What it is:** Composable and token parsers no longer fail silently or crash. On parse failure they return a structured result with `error` and optional `rawSource` (the file contents) so the AI can still use the data.
+
+**Usage:** No extra prompts needed. When you call `get_component` and a composable fails to parse, the response includes `composableErrors` with `fileName`, `error`, and `rawSource`. When you call `get_tokens` with `type: "all"` (or a specific type), the response includes an `errors` array for failed token files and still returns parsed tokens where parsing succeeded. The system never "breaks" entirely.
+
+### Slots in `get_component`
+
+**What it is:** Each component response now includes a **slots** array: slot names (default and named), scoped props (`:propName`), and optional description. The **usageExample** is extended with slot placeholders (e.g. `<template #header>`) when the component has slots.
+
+**Usage:** Ask for component details and usage; the AI gets slot names and how to pass content. Example prompts:
+
+- "What slots does the Table component have?"
+- "Show me how to use the modal header slot"
+- "How do I use the row scoped slot in the table?"
+
+### File watching and cache
+
+**What it is:** The server watches `design-system-next/src/**/*.{ts,vue}`. When a file changes, the cache for that component is invalidated. The next `get_component` for that component recomputes and returns fresh data. No server restart needed.
+
+**Usage:** When you develop or patch the design system locally (e.g. in `node_modules/design-system-next` or a linked package), just save files; the next time the AI asks for that component it gets the updated props, slots, composables, etc. To disable watching (e.g. in CI), set `DISABLE_MCP_WATCH=true` in the environment.
+
+### Composable parser (ts-morph)
+
+**What it is:** The composable parser was migrated from regex to **ts-morph**. It now correctly handles multi-line signatures, typed parameters, and return object extraction via the AST. Same `ComposableInfo` shape; on failure, `parseComposableWithFallback` still returns `error` and `rawSource`.
+
+**Usage:** No change for callers. You get more accurate composable signatures and returned members, especially for complex or formatted code. Tests in `tests/parsers/composable-parser.test.ts` lock this behavior.
+
 ## Technical Architecture
 
 ### How Parsing Works
@@ -179,24 +249,28 @@ The discovery function (`getSubComponents`) scans for all three patterns and rep
 
 #### Composable Analysis
 
-The composable parser (`src/parsers/composable-parser.ts`) finds `use-*.ts` files in each component directory and extracts:
+The composable parser (`src/parsers/composable-parser.ts`) uses **ts-morph** (same shared `Project` as props/type parsers) to find exported `use*` functions and `export const use* = () => {}` in each component's `use-*.ts` files. It extracts:
 
 - The exported function name (e.g., `useTable`, `useDraggableTableRows`)
-- The full parameter signature including types (e.g., `(props: TablePropTypes, emit: SetupContext<TableEmitTypes>['emit'], slots: Slots)`)
-- The list of returned members from the final `return { ... }` block
+- The full parameter signature including types (e.g., `(props: TablePropTypes, emit: ..., slots: Slots)`)
+- The list of returned members from the final `return { ... }` or arrow-body object literal
 
-This uses regex rather than ts-morph since composable return statements are structurally simple and the regex approach avoids the overhead of full AST resolution for these files.
+If parsing fails, `parseComposableWithFallback` returns an error and the raw file source so the AI can still use the composable.
 
 #### Token Parsing
 
-Design tokens are extracted from `src/assets/scripts/*.ts` files using regex matching against known object patterns (`colorScheme`, `spacing`, `borderRadius`, `maxWidth`, `utilities`). This is simpler than AST parsing since token files follow consistent, flat structures.
+Design tokens are extracted from `src/assets/scripts/*.ts` files using regex matching against known object patterns (`colorScheme`, `spacing`, `borderRadius`, `maxWidth`, `utilities`). The server uses **graceful fallback**: if a token file fails to parse, the response includes `error` and `rawSource` so the AI can still use the token file content.
 
-### Caching Behavior
+#### Slot Extraction
 
-ts-morph's `Project` instance caches source files in memory after the first parse. This means:
+The slot parser (`src/parsers/slot-parser.ts`) scans the Vue template string for `<slot>`, `<slot name="...">`, and scoped props (`:propName="..."`). It returns slot names (including `default`), optional props map, and feeds into the usage example so slot placeholders appear when a component has slots.
 
-- Subsequent calls to `get_component` or `search_by_prop` for the same component are fast
-- If the `design-system-next` package is updated via `npm install`, the server must be **restarted** to pick up changes
+### Caching and File Watching
+
+- **Component cache** — `get_component` results are cached in memory by component name. Repeated calls for the same component return the cached payload until invalidated.
+- **File watcher** — When the server runs, it watches `design-system-next/src/**/*.{ts,vue}` (via **chokidar**). On change/add/unlink, the cache for the affected component is invalidated so the next `get_component` returns fresh data. No restart needed when you edit the design system locally.
+- **Disable watching** — Set `DISABLE_MCP_WATCH=true` (e.g. in CI or when the design system is not under active development) to skip starting the watcher.
+- ts-morph's `Project` also caches source files in memory after the first parse, so repeated parsing is fast.
 
 ### How This Compares to shadcn/ui MCP Servers
 
@@ -249,7 +323,7 @@ The [official shadcn MCP server](https://ui.shadcn.com/docs/mcp) and community a
 - **No install capability** — The official shadcn server can install components via the CLI. This server is read-only.
 - **No blocks/templates** — shadcn servers serve pre-built page layouts and templates. This server focuses on individual components and their APIs.
 - **ts-morph adds weight** — The `ts-morph` dependency (which bundles the TypeScript compiler) adds ~80 MB to `node_modules`. shadcn servers that simply fetch from GitHub have no heavy dependencies.
-- **Regex fallback for some parsers** — Composable and token parsing use regex rather than AST. This works for the current design system's patterns but could break if the file structure changes significantly.
+- **Token parsers use regex** — Token files are parsed with regex; on failure the server returns `error` and `rawSource` so the AI can still use the content. Composable parsing now uses ts-morph.
 - **Manual category mapping** — Component categories are hardcoded in `index.ts` rather than derived from the source. New components added to the design system won't have a category until the mapping is updated.
 
 ## Development
@@ -271,8 +345,9 @@ npm start
 ## Dependencies
 
 - `@modelcontextprotocol/sdk` - MCP SDK for building servers
+- `chokidar` - File watcher for design-system source (cache invalidation)
 - `design-system-next` - Sprout Design System Vue component library
-- `ts-morph` - TypeScript AST analysis for structured prop/type extraction
+- `ts-morph` - TypeScript AST analysis for structured prop/type/composable extraction
 
 ## License
 
